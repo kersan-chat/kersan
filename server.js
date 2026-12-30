@@ -73,7 +73,7 @@ function loadState() {
       state.slots = parsed.slots;
       state.messages = parsed.messages.filter(isMessage);
       for (const token of Object.keys(state.slots)) {
-        state.slots[token].conn = null;
+        state.slots[token].conns = new Set();
         state.slots[token].lastSeen = state.slots[token].lastSeen || Date.now();
       }
     }
@@ -106,6 +106,24 @@ function saveState() {
 
 function slotCount() {
   return Object.keys(state.slots).length;
+}
+
+function slotConns(slot) {
+  if (!slot) return new Set();
+  if (!(slot.conns instanceof Set)) slot.conns = new Set();
+  return slot.conns;
+}
+
+function online(slot) {
+  return slotConns(slot).size > 0;
+}
+
+function sendToSlot(slot, obj) {
+  let sent = 0;
+  for (const conn of slotConns(slot)) {
+    if (sendTo(conn, obj)) sent++;
+  }
+  return sent;
 }
 
 function otherSlot(token) {
@@ -235,7 +253,7 @@ function handleJoin(req, res) {
       name,
       joinedAt: Date.now(),
       lastSeen: Date.now(),
-      conn: null
+      conns: new Set()
     };
     state.slots[token] = slot;
     saveState();
@@ -245,7 +263,7 @@ function handleJoin(req, res) {
       sid: slot.sid,
       name: slot.name,
       peerName: peer ? peer.name : '',
-      peerOnline: !!(peer && peer.conn),
+      peerOnline: online(peer),
       messages: state.messages
     });
   }).catch(() => sendJson(res, 400, { error: 'طلب غير صالح.' }));
@@ -274,7 +292,7 @@ function handleResume(req, res) {
         name: name || 'جهاز',
         joinedAt: Date.now(),
         lastSeen: Date.now(),
-        conn: null
+        conns: new Set()
       };
       state.slots[token] = slot;
     } else {
@@ -288,7 +306,7 @@ function handleResume(req, res) {
       sid: slot.sid,
       name: slot.name,
       peerName: peer ? peer.name : '',
-      peerOnline: !!(peer && peer.conn),
+      peerOnline: online(peer),
       messages: state.messages
     });
   }).catch(() => sendJson(res, 400, { error: 'طلب غير صالح.' }));
@@ -299,8 +317,8 @@ function handleLeave(req, res) {
     const token = typeof body.token === 'string' ? body.token : '';
     const slot = state.slots[token];
     if (slot) {
-      if (slot.conn) {
-        try { slot.conn.close(4002, 'left'); } catch (err) {}
+      for (const conn of slotConns(slot)) {
+        try { conn.close(4002, 'left'); } catch (err) {}
       }
       delete state.slots[token];
       saveState();
@@ -369,12 +387,12 @@ function sendTo(conn, obj) {
 function broadcastPresence() {
   for (const token of Object.keys(state.slots)) {
     const slot = state.slots[token];
-    if (!slot.conn) continue;
+    if (!online(slot)) continue;
     const peer = otherSlot(token);
-    sendTo(slot.conn, {
+    sendToSlot(slot, {
       type: 'presence',
       peerName: peer ? peer.name : '',
-      peerOnline: !!(peer && peer.conn)
+      peerOnline: online(peer)
     });
   }
 }
@@ -393,7 +411,7 @@ wss.on('connection', (conn, req) => {
     return;
   }
 
-  slot.conn = conn;
+  slotConns(slot).add(conn);
   slot.lastSeen = Date.now();
   conn.isAlive = true;
   conn.token = token;
@@ -404,7 +422,7 @@ wss.on('connection', (conn, req) => {
     sid: slot.sid,
     name: slot.name,
     peerName: peer ? peer.name : '',
-    peerOnline: !!(peer && peer.conn),
+    peerOnline: online(peer),
     messages: state.messages
   });
   broadcastPresence();
@@ -438,8 +456,7 @@ wss.on('connection', (conn, req) => {
         }
         if (status.length) {
           saveState();
-          const peerSlot = otherSlot(token);
-          if (peerSlot && peerSlot.conn) sendTo(peerSlot.conn, { type: 'status', status });
+          sendToSlot(otherSlot(token), { type: 'status', status });
         }
       }
       broadcastPresence();
@@ -450,20 +467,21 @@ wss.on('connection', (conn, req) => {
       const text = typeof data.text === 'string' ? data.text : '';
       if (!text.trim()) return;
       const peerSlot = otherSlot(token);
+      const peerReachable = online(peerSlot);
       const msg = {
         id: 'm' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'),
         sid: current.sid,
         name: current.name,
         text: text.slice(0, 4000),
         ts: Date.now(),
-        delivered: !!(peerSlot && peerSlot.conn),
+        delivered: peerReachable,
         read: false
       };
       state.messages.push(msg);
       if (state.messages.length > MAX_MESSAGES) state.messages = state.messages.slice(-MAX_MESSAGES);
       saveState();
-      sendTo(conn, { type: 'msg', message: msg });
-      if (peerSlot && peerSlot.conn) sendTo(peerSlot.conn, { type: 'msg', message: msg });
+      sendToSlot(slot, { type: 'msg', message: msg });
+      sendToSlot(peerSlot, { type: 'msg', message: msg });
       return;
     }
 
@@ -487,34 +505,30 @@ wss.on('connection', (conn, req) => {
         saveState();
         for (const key of Object.keys(state.slots)) {
           const s = state.slots[key];
-          if (s.sid !== current.sid && s.conn) sendTo(s.conn, { type: 'status', status });
+          if (s.sid !== current.sid) sendToSlot(s, { type: 'status', status });
         }
       }
       return;
     }
 
     if (data.type === 'typing') {
-      const peerSlot = otherSlot(token);
-      if (peerSlot && peerSlot.conn) {
-        sendTo(peerSlot.conn, {
-          type: 'typing',
-          from: current.sid,
-          name: current.name,
-          on: !!data.on
-        });
-      }
+      sendToSlot(otherSlot(token), {
+        type: 'typing',
+        from: current.sid,
+        name: current.name,
+        on: !!data.on
+      });
       return;
     }
   });
 
   conn.on('close', () => {
     const current = state.slots[token];
-    if (current && current.conn === conn) {
-      current.conn = null;
-      current.lastSeen = Date.now();
-      saveState();
-      broadcastPresence();
-    }
+    if (!current) return;
+    slotConns(current).delete(conn);
+    current.lastSeen = Date.now();
+    saveState();
+    broadcastPresence();
   });
 
   conn.on('error', () => {});
