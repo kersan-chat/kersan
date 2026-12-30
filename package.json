@@ -1,0 +1,16 @@
+{
+  "name": "kersan",
+  "version": "1.0.0",
+  "private": true,
+  "description": "kersan - chat room for exactly two people",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  }
+}
